@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 
@@ -21,6 +22,7 @@ COPY_CHUNK_BYTES = 1024 * 1024
 SECTION_REQUEST_SECONDS = 20
 SECTION_DISCOVERY_SECONDS = 5
 MOUNT_SECONDS_PER_DEVICE = 8
+PROBE_SECONDS = 2
 DEVICE_LINE = re.compile(r"^- (?P<name>.+?): (?P<id>[0-9a-f]{16,64}) on ")
 
 
@@ -197,11 +199,55 @@ def call_sftp(device_id: str, method: str, deadline: float) -> str:
     return result.stdout
 
 
+def is_directory(path: str, seconds: float) -> bool:
+    """Probe a path without letting a wedged network mount eat the deadline."""
+    if seconds <= 0:
+        return False
+    verdict: list[bool] = []
+
+    def probe() -> None:
+        try:
+            verdict.append(os.path.isdir(path))
+        except OSError:
+            verdict.append(False)
+
+    worker = threading.Thread(target=probe, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return bool(verdict and verdict[0])
+
+
+def mount_is_live(path: str) -> bool:
+    """A mount point can outlive its sshfs; ask the mount table, not the path."""
+    try:
+        target = os.path.realpath(path)
+        with open(
+            os.environ.get("FLEA_MOUNTINFO", "/proc/self/mountinfo"), encoding="utf-8"
+        ) as mountinfo:
+            for line in mountinfo:
+                columns = line.split()
+                if len(columns) > 4 and columns[4] == target:
+                    return True
+        return False
+    except OSError:
+        return is_directory(path, PROBE_SECONDS)
+
+
 def mount_device(device_id: str, deadline: float) -> str | None:
     if "b true" not in call_sftp(device_id, "mountAndWait", deadline):
         return None
     match = re.search(r'"([^"]*)"', call_sftp(device_id, "mountPoint", deadline))
-    return match.group(1) if match and match.group(1) else None
+    if not match or not match.group(1):
+        return None
+    mountpoint = match.group(1)
+    if mount_is_live(mountpoint):
+        return mountpoint
+    # The daemon still calls it mounted, but its sshfs is gone. Drop it so the
+    # next ask rebuilds the share instead of leaving an empty folder behind.
+    call_sftp(device_id, "unmount", deadline)
+    if "b true" not in call_sftp(device_id, "mountAndWait", deadline):
+        return None
+    return mountpoint if mount_is_live(mountpoint) else None
 
 
 def handle_section() -> dict:
@@ -222,9 +268,10 @@ def handle_section() -> dict:
         except (TimeoutError, OSError):
             mountpoint = None
         fallback = f"/run/user/{os.getuid()}/{device_id}"
-        if mountpoint and Path(mountpoint).is_dir():
+        if mountpoint:
             storage = Path(mountpoint) / "storage" / "emulated" / "0"
-            opens = str(storage) if storage.is_dir() else mountpoint
+            remaining = min(PROBE_SECONDS, deadline - time.monotonic())
+            opens = str(storage) if is_directory(str(storage), remaining) else mountpoint
             rows.append(
                 {"id": device_id, "label": name, "glyph": "phone", "state": "on", "opens": opens}
             )

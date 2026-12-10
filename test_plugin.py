@@ -83,6 +83,7 @@ def run_plugin(
     device_lines: list[str] | None = None,
     mount_points: dict[str, str] | None = None,
     mount_failures: list[str] | None = None,
+    mounts: list[str] | None = None,
 ) -> tuple[list[dict], list[str], Path]:
     fake_bin = root / "bin"
     fake_bin.mkdir(parents=True)
@@ -95,6 +96,11 @@ def run_plugin(
 
     argv_log = root / "share-argv.json"
     cache_home = root / "cache"
+    mountinfo = root / "mountinfo"
+    live_mounts = list((mount_points or {}).values()) if mounts is None else mounts
+    mountinfo.write_text(
+        "".join(f"0 0 0:0 / {path} rw - fuse.sshfs sshfs rw\n" for path in live_mounts)
+    )
     env = os.environ.copy()
     env.update(
         PATH=f"{fake_bin}:{env['PATH']}",
@@ -105,6 +111,7 @@ def run_plugin(
         FAKE_MOUNT_FAILURES=json.dumps([] if mount_failures is None else mount_failures),
         FAKE_ARGV_LOG=str(argv_log),
         XDG_CACHE_HOME=str(cache_home),
+        FLEA_MOUNTINFO=str(mountinfo),
     )
     process = subprocess.run(
         [sys.executable, str(PLUGIN)],
@@ -318,6 +325,29 @@ class PluginTests(unittest.TestCase):
                     }
                 ],
             )
+
+    def test_section_reports_a_mount_whose_sshfs_is_gone_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device_id = "04ac1ec2ffd747e490926db980d7d642"
+            mount = root / "mounts" / device_id
+            mount.mkdir(parents=True)
+
+            replies, _, _ = run_plugin(
+                root,
+                [HELLO, run_section()],
+                device_lines=[
+                    f"- Galaxy A56 5G: {device_id}"
+                    " on 192.168.1.102 via LAN (paired and reachable)"
+                ],
+                mount_points={device_id: str(mount)},
+                mounts=[],
+            )
+
+            self.assertEqual(replies[-1]["op"], "section")
+            row = replies[-1]["rows"][0]
+            self.assertEqual(row["state"], "off")
+            self.assertEqual(row["opens"], f"/run/user/{os.getuid()}/{device_id}")
 
     def test_section_without_devices_is_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
