@@ -24,6 +24,8 @@ SECTION_DISCOVERY_SECONDS = 5
 MOUNT_SECONDS_PER_DEVICE = 8
 PROBE_SECONDS = 2
 DEVICE_LINE = re.compile(r"^- (?P<name>.+?): (?P<id>[0-9a-f]{16,64}) on ")
+MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
+UNMOUNT_SECONDS = 2
 
 
 class OperationError(Exception):
@@ -199,10 +201,13 @@ def call_sftp(device_id: str, method: str, deadline: float) -> str:
     return result.stdout
 
 
-def is_directory(path: str, seconds: float) -> bool:
-    """Probe a path without letting a wedged network mount eat the deadline."""
+def probe_directory(path: str, seconds: float) -> bool | None:
+    """Probe a path without letting a wedged network mount eat the deadline.
+
+    Returns None when the filesystem call did not answer in time.
+    """
     if seconds <= 0:
-        return False
+        return None
     verdict: list[bool] = []
 
     def probe() -> None:
@@ -214,23 +219,30 @@ def is_directory(path: str, seconds: float) -> bool:
     worker = threading.Thread(target=probe, daemon=True)
     worker.start()
     worker.join(seconds)
-    return bool(verdict and verdict[0])
+    return verdict[0] if verdict else None
+
+
+def decode_mount_path(value: str) -> str:
+    return MOUNT_ESCAPE.sub(lambda match: chr(int(match.group(1), 8)), value)
 
 
 def mount_is_live(path: str) -> bool:
     """A mount point can outlive its sshfs; ask the mount table, not the path."""
+    target = os.path.normpath(path)
     try:
-        target = os.path.realpath(path)
         with open(
             os.environ.get("FLEA_MOUNTINFO", "/proc/self/mountinfo"), encoding="utf-8"
         ) as mountinfo:
             for line in mountinfo:
                 columns = line.split()
-                if len(columns) > 4 and columns[4] == target:
+                if (
+                    len(columns) > 4
+                    and os.path.normpath(decode_mount_path(columns[4])) == target
+                ):
                     return True
         return False
     except OSError:
-        return is_directory(path, PROBE_SECONDS)
+        return False
 
 
 def mount_device(device_id: str, deadline: float) -> str | None:
@@ -269,16 +281,31 @@ def handle_section() -> dict:
             mountpoint = None
         fallback = f"/run/user/{os.getuid()}/{device_id}"
         if mountpoint:
-            storage = Path(mountpoint) / "storage" / "emulated" / "0"
+            storage = str(Path(mountpoint) / "storage" / "emulated" / "0")
             remaining = min(PROBE_SECONDS, deadline - time.monotonic())
-            opens = str(storage) if is_directory(str(storage), remaining) else mountpoint
-            rows.append(
-                {"id": device_id, "label": name, "glyph": "phone", "state": "on", "opens": opens}
-            )
-        else:
-            rows.append(
-                {"id": device_id, "label": name, "glyph": "phone", "state": "off", "opens": fallback}
-            )
+            present = probe_directory(storage, remaining)
+            if present is None:
+                # The mount table still lists the share, but its sshfs is not
+                # answering. Drop it so the next refresh builds a fresh mount
+                # instead of handing Flea a folder that hangs when opened.
+                try:
+                    call_sftp(
+                        device_id,
+                        "unmount",
+                        min(deadline, time.monotonic() + UNMOUNT_SECONDS),
+                    )
+                except (TimeoutError, OSError):
+                    pass
+                mountpoint = None
+            else:
+                opens = storage if present else mountpoint
+                rows.append(
+                    {"id": device_id, "label": name, "glyph": "phone", "state": "on", "opens": opens}
+                )
+                continue
+        rows.append(
+            {"id": device_id, "label": name, "glyph": "phone", "state": "off", "opens": fallback}
+        )
     return {"op": "section", "rows": rows}
 
 

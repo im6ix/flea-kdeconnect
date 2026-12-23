@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 import plugin
@@ -348,6 +349,61 @@ class PluginTests(unittest.TestCase):
             row = replies[-1]["rows"][0]
             self.assertEqual(row["state"], "off")
             self.assertEqual(row["opens"], f"/run/user/{os.getuid()}/{device_id}")
+
+    def test_mount_is_live_uses_mountinfo_without_touching_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mountinfo = Path(tmp) / "mountinfo"
+            path = "/run/user/1000/phone with space"
+            escaped = path.replace(" ", r"\040")
+            mountinfo.write_text(
+                f"351 61 0:123 / {escaped} rw - fuse.sshfs sshfs rw\n"
+            )
+            with mock.patch.dict(os.environ, {"FLEA_MOUNTINFO": str(mountinfo)}):
+                with (
+                    mock.patch.object(
+                        plugin.os.path,
+                        "realpath",
+                        side_effect=AssertionError("must not resolve mount path"),
+                    ),
+                    mock.patch.object(
+                        plugin.os.path,
+                        "isdir",
+                        side_effect=AssertionError("must not stat mount path"),
+                    ),
+                ):
+                    self.assertTrue(plugin.mount_is_live(path))
+                    self.assertFalse(plugin.mount_is_live("/run/user/1000/other"))
+
+    def test_probe_directory_returns_none_when_mount_hangs(self):
+        def wedged(path):
+            time.sleep(0.5)
+            return True
+
+        with mock.patch.object(plugin.os.path, "isdir", side_effect=wedged):
+            started = time.monotonic()
+            self.assertIsNone(plugin.probe_directory("/wedged", 0.05))
+            self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_section_unmounts_a_wedged_mount(self):
+        device_id = "04ac1ec2ffd747e490926db980d7d642"
+        mountpoint = f"/run/user/{os.getuid()}/{device_id}"
+        with (
+            mock.patch.object(
+                plugin,
+                "discover_reachable_devices",
+                return_value=[("Galaxy A56 5G", device_id)],
+            ),
+            mock.patch.object(plugin, "mount_device", return_value=mountpoint),
+            mock.patch.object(plugin, "probe_directory", return_value=None),
+            mock.patch.object(plugin, "call_sftp") as call_sftp,
+        ):
+            reply = plugin.handle_section()
+
+        self.assertEqual(reply["op"], "section")
+        row = reply["rows"][0]
+        self.assertEqual(row["state"], "off")
+        self.assertEqual(row["opens"], mountpoint)
+        self.assertEqual(call_sftp.call_args.args[:2], (device_id, "unmount"))
 
     def test_section_without_devices_is_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
